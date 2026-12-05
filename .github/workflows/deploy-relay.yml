@@ -1,0 +1,19 @@
+name: Deploy Cloudflare Relay
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'cloudflare-relay/**'
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone repository
+        run: git clone --depth 1 https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git .
+      - uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          workingDirectory: cloudflare-relay
