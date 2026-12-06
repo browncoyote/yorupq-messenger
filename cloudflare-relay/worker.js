@@ -27,8 +27,48 @@ export class RelayRoom extends DurableObject {
       } catch {
         return;
       }
-      const peerId = bundle.peerId || env.senderId;
-      if (!peerId) return;
+
+      const peerId = env.senderId;
+      if (
+        !bundle ||
+        typeof bundle !== "object" ||
+        typeof peerId !== "string" ||
+        peerId.trim().length === 0 ||
+        typeof bundle.peerId !== "string" ||
+        bundle.peerId.trim().length === 0 ||
+        peerId !== bundle.peerId
+      ) {
+        ws.send(
+          JSON.stringify({
+            type: "ERROR",
+            senderId: "relay",
+            recipientId: peerId || "",
+            payload: "REGISTER peerId must be non-empty and match the bundle",
+            timestamp: Date.now(),
+          })
+        );
+        return;
+      }
+
+      const alreadyRegistered = this.ctx
+        .getWebSockets()
+        .some(
+          (sock) =>
+            sock !== ws && sock.deserializeAttachment()?.peerId === peerId
+        );
+      if (alreadyRegistered) {
+        ws.send(
+          JSON.stringify({
+            type: "ERROR",
+            senderId: "relay",
+            recipientId: peerId,
+            payload: `Peer ${peerId} is already registered`,
+            timestamp: Date.now(),
+          })
+        );
+        return;
+      }
+
       ws.serializeAttachment({ peerId, bundle });
       this.broadcastPeersList();
     } else if (env.type === "HANDSHAKE_INIT" || env.type === "CHAT_MESSAGE") {

@@ -24,7 +24,6 @@ import org.bouncycastle.pqc.crypto.mlkem.MLKEMKeyPairGenerator
 import org.bouncycastle.pqc.crypto.mlkem.MLKEMParameters
 import org.bouncycastle.pqc.crypto.mlkem.MLKEMPrivateKeyParameters
 import org.bouncycastle.pqc.crypto.mlkem.MLKEMPublicKeyParameters
-import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -46,6 +45,7 @@ object PostQuantumCrypto {
     private const val PROTOCOL_SALT = "YORUPQ-MLKEM768-X25519-V1"
     private const val GCM_TAG_BITS = 128
     private const val GCM_IV_BYTES = 12
+    private const val MAX_RATCHET_SKIP = 1_000L
 
     private val secureRandom = SecureRandom()
 
@@ -54,7 +54,23 @@ object PostQuantumCrypto {
         val peerId: String,
         val rootKey: ByteArray,
         var txCounter: Long = 0L,
-        var rxHighestCounter: Long = -1L
+        var rxHighestCounter: Long = -1L,
+        internal val chainKeysBySender: MutableMap<String, ByteArray> = mutableMapOf(),
+        internal val nextChainCounterBySender: MutableMap<String, Long> = mutableMapOf()
+    ) {
+        @Synchronized
+        fun clearSecretMaterial() {
+            rootKey.fill(0)
+            chainKeysBySender.values.forEach { it.fill(0) }
+            chainKeysBySender.clear()
+            nextChainCounterBySender.clear()
+        }
+    }
+
+    private data class RatchetResult(
+        val messageKey: ByteArray,
+        val nextChainKey: ByteArray,
+        val nextCounter: Long
     )
 
     fun generateLocalIdentity(displayName: String): LocalIdentity {
@@ -247,29 +263,39 @@ object PostQuantumCrypto {
         senderId: String,
         recipientId: String,
         plaintext: String
-    ): EncryptedMessagePayload {
-        val counter = session.txCounter++
-        val timestamp = System.currentTimeMillis()
-        val msgKey = deriveMessageKey(session.rootKey, senderId, counter)
+    ): EncryptedMessagePayload = synchronized(session) {
+        check(session.txCounter < Long.MAX_VALUE) { "Session send counter exhausted" }
+        val counter = session.txCounter
+        val ratchet = deriveRatchetResult(session, senderId, counter)
+        try {
+            val timestamp = System.currentTimeMillis()
+            val iv = ByteArray(GCM_IV_BYTES)
+            secureRandom.nextBytes(iv)
 
-        val iv = ByteArray(GCM_IV_BYTES)
-        secureRandom.nextBytes(iv)
+            val aad = buildAad(session.sessionId, senderId, recipientId, counter, timestamp)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(
+                Cipher.ENCRYPT_MODE,
+                SecretKeySpec(ratchet.messageKey, "AES"),
+                GCMParameterSpec(GCM_TAG_BITS, iv)
+            )
+            cipher.updateAAD(aad)
+            val ciphertext = cipher.doFinal(plaintext.toByteArray(StandardCharsets.UTF_8))
 
-        val aad = buildAad(session.sessionId, senderId, recipientId, counter, timestamp)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(msgKey, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
-        cipher.updateAAD(aad)
-        val ciphertext = cipher.doFinal(plaintext.toByteArray(StandardCharsets.UTF_8))
+            advanceChain(session, senderId, ratchet)
+            session.txCounter++
 
-        msgKey.fill(0)
-
-        return EncryptedMessagePayload(
-            sessionId = session.sessionId,
-            counter = counter,
-            ivB64 = b64Encode(iv),
-            ciphertextB64 = b64Encode(ciphertext),
-            timestamp = timestamp
-        )
+            EncryptedMessagePayload(
+                sessionId = session.sessionId,
+                counter = counter,
+                ivB64 = b64Encode(iv),
+                ciphertextB64 = b64Encode(ciphertext),
+                timestamp = timestamp
+            )
+        } finally {
+            ratchet.messageKey.fill(0)
+            ratchet.nextChainKey.fill(0)
+        }
     }
 
     fun decryptMessage(
@@ -277,22 +303,34 @@ object PostQuantumCrypto {
         senderId: String,
         recipientId: String,
         payload: EncryptedMessagePayload
-    ): String {
-        val iv = b64Decode(payload.ivB64)
-        val ciphertext = b64Decode(payload.ciphertextB64)
-        val msgKey = deriveMessageKey(session.rootKey, senderId, payload.counter)
+    ): String = synchronized(session) {
+        require(payload.counter > session.rxHighestCounter) { "Replay detected" }
+        require(payload.counter < Long.MAX_VALUE) { "Session receive counter exhausted" }
 
-        val aad = buildAad(payload.sessionId, senderId, recipientId, payload.counter, payload.timestamp)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(msgKey, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
-        cipher.updateAAD(aad)
-        val plaintextBytes = cipher.doFinal(ciphertext)
+        val ratchet = deriveRatchetResult(session, senderId, payload.counter)
+        var plaintextBytes: ByteArray? = null
+        try {
+            val iv = b64Decode(payload.ivB64)
+            val ciphertext = b64Decode(payload.ciphertextB64)
+            val aad = buildAad(payload.sessionId, senderId, recipientId, payload.counter, payload.timestamp)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(
+                Cipher.DECRYPT_MODE,
+                SecretKeySpec(ratchet.messageKey, "AES"),
+                GCMParameterSpec(GCM_TAG_BITS, iv)
+            )
+            cipher.updateAAD(aad)
+            val decryptedBytes = cipher.doFinal(ciphertext)
+            plaintextBytes = decryptedBytes
 
-        msgKey.fill(0)
-        if (payload.counter > session.rxHighestCounter) {
+            advanceChain(session, senderId, ratchet)
             session.rxHighestCounter = payload.counter
+            String(decryptedBytes, StandardCharsets.UTF_8)
+        } finally {
+            ratchet.messageKey.fill(0)
+            ratchet.nextChainKey.fill(0)
+            plaintextBytes?.fill(0)
         }
-        return String(plaintextBytes, StandardCharsets.UTF_8)
     }
 
     /**
@@ -351,21 +389,64 @@ object PostQuantumCrypto {
         return out
     }
 
-    private fun deriveMessageKey(
-        rootKey: ByteArray,
-        senderId: String,
-        counter: Long
-    ): ByteArray {
+    private fun deriveInitialChainKey(rootKey: ByteArray, senderId: String): ByteArray {
         val hkdf = HKDFBytesGenerator(SHA256Digest())
-        val info = ByteBuffer.allocate(senderId.length + 8 + 11)
-            .put("msg-key-v1:".toByteArray(StandardCharsets.UTF_8))
-            .put(senderId.toByteArray(StandardCharsets.UTF_8))
-            .putLong(counter)
-            .array()
+        val info = "chain-key-v1:$senderId".toByteArray(StandardCharsets.UTF_8)
         hkdf.init(HKDFParameters(rootKey, PROTOCOL_SALT.toByteArray(StandardCharsets.UTF_8), info))
         val key = ByteArray(32)
         hkdf.generateBytes(key, 0, 32)
         return key
+    }
+
+    private fun deriveRatchetResult(
+        session: HybridSession,
+        senderId: String,
+        counter: Long
+    ): RatchetResult {
+        var chainKey = session.chainKeysBySender[senderId]?.copyOf()
+            ?: deriveInitialChainKey(session.rootKey, senderId)
+        val nextCounter = session.nextChainCounterBySender[senderId] ?: 0L
+
+        try {
+            require(counter >= nextCounter) { "Message counter is behind the chain ratchet" }
+            require(counter - nextCounter <= MAX_RATCHET_SKIP) {
+                "Message counter is too far ahead of the chain ratchet"
+            }
+            while (nextCounter <= counter) {
+                val info = "message-chain-v1:$nextCounter".toByteArray(StandardCharsets.UTF_8)
+                val hkdf = HKDFBytesGenerator(SHA256Digest())
+                hkdf.init(
+                    HKDFParameters(
+                        chainKey,
+                        PROTOCOL_SALT.toByteArray(StandardCharsets.UTF_8),
+                        info
+                    )
+                )
+                val output = ByteArray(64)
+                hkdf.generateBytes(output, 0, output.size)
+                chainKey.fill(0)
+                chainKey = output.copyOfRange(32, 64)
+                val messageKey = output.copyOfRange(0, 32)
+                output.fill(0)
+
+                if (nextCounter == counter) {
+                    return RatchetResult(messageKey, chainKey, nextCounter + 1)
+                }
+
+                messageKey.fill(0)
+                nextCounter++
+            }
+            error("Unable to advance message chain")
+        } catch (e: Exception) {
+            chainKey.fill(0)
+            throw e
+        }
+    }
+
+    private fun advanceChain(session: HybridSession, senderId: String, ratchet: RatchetResult) {
+        session.chainKeysBySender[senderId]?.fill(0)
+        session.chainKeysBySender[senderId] = ratchet.nextChainKey.copyOf()
+        session.nextChainCounterBySender[senderId] = ratchet.nextCounter
     }
 
     private fun buildAad(

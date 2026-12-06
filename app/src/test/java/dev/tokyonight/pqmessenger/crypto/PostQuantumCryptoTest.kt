@@ -2,6 +2,7 @@ package dev.tokyonight.pqmessenger.crypto
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import javax.crypto.AEADBadTagException
@@ -58,6 +59,53 @@ class PostQuantumCryptoTest {
     }
 
     @Test
+    fun `message chain ratchets forward and rejects replayed messages`() {
+        val alice = PostQuantumCrypto.generateLocalIdentity("Alice")
+        val bob = PostQuantumCrypto.generateLocalIdentity("Bob")
+        val (hsInit, aliceSession) = PostQuantumCrypto.initiateHandshake(alice, bob.bundle)
+        val bobSession = PostQuantumCrypto.acceptHandshake(bob, hsInit)
+        val forwardSession = PostQuantumCrypto.acceptHandshake(bob, hsInit)
+
+        val messages = listOf("first", "second", "third").map { plaintext ->
+            PostQuantumCrypto.encryptMessage(
+                session = aliceSession,
+                senderId = alice.bundle.peerId,
+                recipientId = bob.bundle.peerId,
+                plaintext = plaintext
+            )
+        }
+
+        messages.forEachIndexed { index, message ->
+            assertEquals(
+                listOf("first", "second", "third")[index],
+                PostQuantumCrypto.decryptMessage(
+                    session = bobSession,
+                    senderId = alice.bundle.peerId,
+                    recipientId = bob.bundle.peerId,
+                    payload = message
+                )
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PostQuantumCrypto.decryptMessage(
+                session = bobSession,
+                senderId = alice.bundle.peerId,
+                recipientId = bob.bundle.peerId,
+                payload = messages.first()
+            )
+        }
+        assertEquals(
+            "third",
+            PostQuantumCrypto.decryptMessage(
+                session = forwardSession,
+                senderId = alice.bundle.peerId,
+                recipientId = bob.bundle.peerId,
+                payload = messages.last()
+            )
+        )
+    }
+
+    @Test
     fun `safety numbers are symmetric between peers`() {
         val alice = PostQuantumCrypto.generateLocalIdentity("Alice")
         val bob = PostQuantumCrypto.generateLocalIdentity("Bob")
@@ -83,7 +131,7 @@ class PostQuantumCryptoTest {
             recipientId = bob.bundle.peerId,
             plaintext = "Secret payload"
         )
-        val tampered = encrypted.copy(counter = encrypted.counter + 1)
+        val tampered = encrypted.copy(timestamp = encrypted.timestamp + 1)
         PostQuantumCrypto.decryptMessage(
             session = bobSession,
             senderId = alice.bundle.peerId,

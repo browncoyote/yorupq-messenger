@@ -340,5 +340,12 @@ class MessengerViewModel : ViewModel() {
     override fun onCleared() {
         super.onCleared()
         relayClient.disconnect()
+        sessionsById.values.forEach { it.clearSecretMaterial() }
+        sessionsById.clear()
+        _uiState.value.localIdentity?.let { identity ->
+            identity.ed25519PrivateKey.fill(0)
+            identity.x25519PrivateKey.fill(0)
+            identity.mlkem768PrivateKey.fill(0)
+        }
     }
 }
