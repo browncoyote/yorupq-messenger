@@ -405,7 +405,7 @@ object PostQuantumCrypto {
     ): RatchetResult {
         var chainKey = session.chainKeysBySender[senderId]?.copyOf()
             ?: deriveInitialChainKey(session.rootKey, senderId)
-        val nextCounter = session.nextChainCounterBySender[senderId] ?: 0L
+        var nextCounter = session.nextChainCounterBySender[senderId] ?: 0L
 
         try {
             require(counter >= nextCounter) { "Message counter is behind the chain ratchet" }
